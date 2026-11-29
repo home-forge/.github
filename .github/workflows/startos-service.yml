@@ -33,7 +33,7 @@ jobs:
 
       # The hadolint image is multi-arch (amd64, arm64) and runs directly on the Pi runner.
       - name: Lint Dockerfile
-        run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+        run: docker run --rm -v "$PWD":/work:ro -w /work hadolint/hadolint:v2.12.0 hadolint Dockerfile
 
       - name: No lint suppressions
         run: |
