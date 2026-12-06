@@ -113,6 +113,15 @@ jobs:
           fi
           exit "$rc"
 
+      # StartOS 0.4.x layer: the same esbuild bundle `make s9pk` runs. Pull requests skip
+      # `package` (home-forge/.github#6), so this is where a broken startos/ shows up before
+      # the merge. Node 22 is installed on the runner (pi_deployment github-runner role).
+      - name: Bundle startos/ (npm ci, npm run build)
+        if: hashFiles('startos/**/*.ts') != '' && hashFiles('package-lock.json') != ''
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
   # Builds linux/amd64 natively on GitHub-hosted runner
   build-amd64:
     if: inputs.run_build
@@ -170,8 +179,11 @@ jobs:
           docker builder prune -f --filter "until=24h"
 
   # Combines the two arch images, runs start-sdk build + verify, uploads .s9pk
+  # Not on pull requests (home-forge/.github#6): only a dev push deploys, and on the single Pi
+  # runner this is the longest job (~9 min) plus a ~1.5 GB handoff. `fast` bundles startos/
+  # for PRs; a pack or manifest error shows up on the dev push, which re-dispatches the issue.
   package:
-    if: inputs.run_build
+    if: inputs.run_build && github.event_name != 'pull_request'
     needs: [build-amd64, build-arm64]
     runs-on: [self-hosted, arm64, linux]
     permissions:
