@@ -18,7 +18,15 @@ env:
 jobs:
   # Runs on the Pi runner like the build jobs (which already run PR code): GitHub-hosted
   # minutes are billed for private repos, and this job ran on every push of every service.
+  #
+  # Skipped where another run of the same commit already does the same work (#8):
+  # - a push to an issue-* branch: the PR's pull_request run checks that commit too, and pr_poll.sh
+  #   reads both events (zero push runs or a skipped one is fine);
+  # - a pull_request from dev (the dev->main PR): the dev push run already checked that commit.
   fast:
+    if: >-
+      !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/issue-'))
+      && !(github.event_name == 'pull_request' && github.head_ref == 'dev')
     runs-on: [self-hosted, arm64, linux]
     steps:
       - uses: actions/checkout@v4
