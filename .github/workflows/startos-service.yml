@@ -11,6 +11,10 @@ on:
         description: Deploy .s9pk to Pi dev StartoOS after build
         type: boolean
         default: false
+      smoke_timeout:
+        description: Seconds the amd64 smoke test waits for the service to answer
+        type: number
+        default: 180
 
 env:
   REGISTRY: ghcr.io
@@ -61,6 +65,23 @@ jobs:
             echo "$found"
             exit 1
           fi
+
+      # Integration tests (home-forge-setup hf-write-tests, contract v2) are written by the
+      # implementation session and can only run against the dev instance, after the merge.
+      # PR runs are not path-filtered, so this is where a syntax or shellcheck error in them
+      # shows up before the merge (home-forge/.github#10). -x follows `source lib/common.sh`.
+      # --severity=error for now: older Wren-written tests carry hundreds of warnings (mostly
+      # SC2046 on `$([ ... ] && echo 0 || echo 1)`); raise it once the repos are cleaned up.
+      - name: Lint integration tests (bash -n, shellcheck)
+        if: hashFiles('tests/integration/**/*.sh') != ''
+        run: |
+          mapfile -t files < <(find tests/integration -name '*.sh' -type f | sort)
+          rc=0
+          for f in "${files[@]}"; do
+            bash -n "$f" || rc=1
+          done
+          docker run --rm -v "$PWD":/work:ro -w /work koalaman/shellcheck:v0.10.0 -x --severity=error "${files[@]}" || rc=1
+          exit "$rc"
 
       - name: Setup Deno
         if: hashFiles('scripts/**/*.ts') != ''
@@ -186,21 +207,154 @@ jobs:
           docker image prune -af
           docker builder prune -f --filter "until=24h"
 
-  # Combines the two arch images, runs start-sdk build + verify, uploads .s9pk
-  # Not on pull requests (home-forge/.github#6): only a dev push deploys, and on the single Pi
-  # runner this is the longest job (~9 min) plus a ~1.5 GB handoff. `fast` bundles startos/
-  # for PRs; a pack or manifest error shows up on the dev push, which re-dispatches the issue.
-  package:
+
+  # Starts the amd64 image once, on a GitHub-hosted amd64 runner (home-forge/.github#10). The dev
+  # VM is arm64, so without this the amd64 image prod installs is built but never run before prod.
+  # Only the image is architecture-specific in the .s9pk: the startos/ JavaScript is the same on
+  # both and runs on the arm64 dev VM on every deploy. Runs in parallel with the arm64 chain (no
+  # extra wall time); a red smoke makes the run red, so dev_poll.sh does not count it as deployed.
+  # Dev pushes only (hosted minutes are billed for private repos); PR runs skip it for now.
+  #
+  # Which check runs:
+  # - scripts/ci-smoke.skip present: pass with a warning, its first line is the reason.
+  # - scripts/ci-smoke.sh present: `bash scripts/ci-smoke.sh` with IMAGE and SMOKE_TIMEOUT set;
+  #   it starts the container with what the service needs and checks a health endpoint.
+  # - otherwise the generic check: start the image with its default command; pass when the first
+  #   exposed TCP port answers HTTP < 500 within SMOKE_TIMEOUT and the container still runs.
+  #   Services whose command comes from startos/main.ts (exec.command, no Dockerfile CMD) need
+  #   ci-smoke.sh or ci-smoke.skip.
+  smoke-amd64:
     if: inputs.run_build && github.event_name != 'pull_request'
+    needs: [build-amd64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}-amd64
+      SMOKE_TIMEOUT: ${{ inputs.smoke_timeout }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the amd64 image
+        run: |
+          docker pull "$IMAGE"
+          digest=$(docker image inspect --format '{{join .RepoDigests ", "}}' "$IMAGE")
+          arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")
+          {
+            echo "### amd64 smoke"
+            echo "- Image: \`${IMAGE}\`"
+            echo "- Digest: \`${digest}\`"
+            echo "- Platform: \`${arch}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$arch" != "linux/amd64" ]; then
+            echo "::error title=smoke-amd64::image platform is ${arch}, expected linux/amd64"
+            exit 1
+          fi
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          summary() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ -f scripts/ci-smoke.skip ]; then
+            reason=$(head -n1 scripts/ci-smoke.skip)
+            echo "::warning title=smoke-amd64 skipped::amd64 not verified: ${reason}"
+            summary "- **Skipped**: amd64 not verified: ${reason} (\`scripts/ci-smoke.skip\`)"
+            exit 0
+          fi
+
+          if [ -f scripts/ci-smoke.sh ]; then
+            summary "- Check: \`scripts/ci-smoke.sh\` (timeout ${SMOKE_TIMEOUT} s)"
+            if bash scripts/ci-smoke.sh; then
+              summary "- **Passed**"
+              exit 0
+            fi
+            echo "::error title=smoke-amd64::scripts/ci-smoke.sh failed"
+            summary "- **Failed**: \`scripts/ci-smoke.sh\` exited non-zero"
+            exit 1
+          fi
+
+          entry=$(docker image inspect --format '{{json .Config.Entrypoint}}' "$IMAGE")
+          cmd=$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")
+          port=$(docker image inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{println $p}}{{end}}' "$IMAGE" \
+            | awk -F/ '$2 == "tcp" {print $1}' | sort -n | head -n1)
+          summary "- Check: generic (Entrypoint \`${entry}\`, Cmd \`${cmd}\`, port \`${port:-none}\`, timeout ${SMOKE_TIMEOUT} s)"
+
+          fail() {
+            echo "::error title=smoke-amd64::$1"
+            summary "- **Failed**: $1"
+            if [ -n "${cid:-}" ]; then
+              logs=$(docker logs --tail 50 "$cid" 2>&1 || true)
+              echo "--- docker logs (last 50 lines) ---"
+              echo "$logs"
+              if grep -q "exec format error" <<<"$logs"; then
+                echo "::error title=smoke-amd64::exec format error: the image holds a binary for another architecture"
+                summary "- \`exec format error\`: the image holds a binary for another architecture"
+              fi
+            fi
+            exit 1
+          }
+
+          hint="add scripts/ci-smoke.sh, or scripts/ci-smoke.skip with a one-line reason"
+          if [ "$entry" = "null" ] && [ "$cmd" = "null" ]; then
+            fail "the image has no default command (Entrypoint and Cmd empty): ${hint}"
+          fi
+          if [ -z "$port" ]; then
+            fail "the image exposes no TCP port: ${hint}"
+          fi
+
+          cid=$(docker run -d -p "127.0.0.1::${port}" "$IMAGE") || fail "docker run failed"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          hostport=$(docker port "$cid" "${port}/tcp" | head -n1 | awk -F: '{print $NF}')
+
+          deadline=$((SECONDS + SMOKE_TIMEOUT))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$cid")" != "true" ]; then
+              code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
+              fail "the container exited early (exit code ${code}) after ${SECONDS} s"
+            fi
+            http=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${hostport}/" || true)
+            http=${http:-000}
+            if [ "$http" != "000" ] && [ "$http" -lt 500 ]; then
+              sleep 2
+              if [ "$(docker inspect -f '{{.State.Running}}' "$cid")" != "true" ]; then
+                fail "port ${port} answered HTTP ${http}, then the container exited"
+              fi
+              echo "port ${port} answered HTTP ${http} after ${SECONDS} s"
+              summary "- **Passed**: port ${port} answered HTTP ${http}"
+              exit 0
+            fi
+            sleep 3
+          done
+          fail "port ${port} gave no HTTP answer below 500 within ${SMOKE_TIMEOUT} s (last: ${http:-000})"
+
+  # Packages the .s9pk and deploys it to the dev StartOS VM in one job (home-forge/.github#10):
+  # same runner, same workspace, so there is no handoff directory between two jobs and no
+  # HANDOFF_MISSING failure class. The job keeps the name `deploy-to-dev`: pi_deployment's
+  # dev_poll.sh, dev_health.py, hf_snapshot.py and the dashboard find the deploy by that name,
+  # and a green run counts as deployed only when this job succeeded.
+  # Not on pull requests (home-forge/.github#6): `fast` bundles startos/ for PRs; a pack or
+  # manifest error shows up on the dev push, which re-dispatches the issue.
+  deploy-to-dev:
+    if: inputs.run_build && inputs.deploy_to_dev && github.event_name != 'pull_request'
     needs: [build-amd64, build-arm64]
     runs-on: [self-hosted, arm64, linux]
     permissions:
       contents: read
       packages: write
-    outputs:
-      s9pk_name: ${{ steps.find.outputs.name }}
-      s9pk_path: ${{ steps.find.outputs.s9pk_path }}
-      service_id: ${{ steps.find.outputs.service_id }}
+    # Two deploys of the same service must not race each other on the dev host.
+    # Groups are repo-scoped; cross-service serialization relies on the single runner
+    # plus the flock in deploy_to_dev.sh.
+    concurrency:
+      group: dev-deploy-${{ github.repository }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -230,57 +384,14 @@ jobs:
       - name: Verify .s9pk
         run: make verify
 
-      # The runner workspace is shared: a later package job (e.g. a feature PR) re-checks
-      # it out and replaces the .s9pk before this run's deploy-to-dev starts. Copy the
-      # artifact to a per-run directory that deploy-to-dev reads instead of the workspace.
-      # Keyed by run_id (not run_attempt) so re-running only deploy-to-dev still finds it.
-      - name: Find .s9pk, service ID and hand off
+      - name: Find .s9pk and service ID
         id: find
-        env:
-          REPO_NAME: ${{ github.event.repository.name }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           name=$(ls *.s9pk | head -1)
           sid=$(grep '^id:' manifest.yaml | head -1 | sed 's/^id:[[:space:]]*//' | tr -d '"')
-          HANDOFF_ROOT="$HOME/s9pk-handoff"
-          HANDOFF_DIR="$HANDOFF_ROOT/$REPO_NAME/$RUN_ID"
-          mkdir -p "$HANDOFF_DIR"
-          cp "$name" "$HANDOFF_DIR/$name"
-          # Drop handoffs that no deploy cleaned up (failed or abandoned runs).
-          find "$HANDOFF_ROOT" -mindepth 2 -maxdepth 2 -type d -mtime +2 -exec rm -rf {} +
-          find "$HANDOFF_ROOT" -mindepth 1 -type d -empty -not -path "$HANDOFF_DIR" -delete
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "s9pk_path=${GITHUB_WORKSPACE}/${name}" >> "$GITHUB_OUTPUT"
           echo "service_id=${sid}" >> "$GITHUB_OUTPUT"
-          echo "s9pk_path=${HANDOFF_DIR}/${name}" >> "$GITHUB_OUTPUT"
-          echo "Handed off ${name} to ${HANDOFF_DIR}"
-
-      - name: Prune Docker images
-        if: always()
-        run: docker image prune -af
-
-  # Deploys the .s9pk to the Pi dev StartoOS instance via start-cli
-  deploy-to-dev:
-    if: inputs.deploy_to_dev
-    needs: [package]
-    runs-on: [self-hosted, arm64, linux]
-    # Two deploys of the same service must not race each other on the dev host.
-    # Groups are repo-scoped; cross-service serialization relies on the single runner
-    # plus the flock in deploy_to_dev.sh.
-    concurrency:
-      group: dev-deploy-${{ github.repository }}
-      cancel-in-progress: false
-    steps:
-      # The .s9pk and service ID come from the package job's per-run handoff directory,
-      # not the workspace: another run's package job may have re-checked it out meanwhile.
-      - name: Verify .s9pk handoff
-        env:
-          S9PK_PATH: ${{ needs.package.outputs.s9pk_path }}
-        run: |
-          if [ ! -f "$S9PK_PATH" ]; then
-            echo "::error::[HANDOFF_MISSING] .s9pk not found at ${S9PK_PATH} — re-run the whole workflow run so the package job rebuilds it"
-            exit 1
-          fi
-          echo "Using ${S9PK_PATH}"
+          echo "Built ${name} (service ${sid})"
 
       - name: Update runner scripts
         run: |
@@ -291,14 +402,12 @@ jobs:
       - name: Deploy to dev StartoOS
         run: ~/skills/deploy_to_dev.sh "${{ github.event.repository.name }}" "$S9PK_PATH"
         env:
-          S9PK_PATH: ${{ needs.package.outputs.s9pk_path }}
-          SERVICE_ID: ${{ needs.package.outputs.service_id }}
+          S9PK_PATH: ${{ steps.find.outputs.s9pk_path }}
+          SERVICE_ID: ${{ steps.find.outputs.service_id }}
 
-      - name: Remove .s9pk handoff
-        if: success()
-        env:
-          S9PK_PATH: ${{ needs.package.outputs.s9pk_path }}
+      # The .s9pk is ~1.5 GB and the workspace stays on the runner VM's disk.
+      - name: Remove .s9pk and prune Docker images
+        if: always()
         run: |
-          dir=$(dirname "$S9PK_PATH")
-          rm -rf "$dir"
-          rmdir --ignore-fail-on-non-empty "$(dirname "$dir")"
+          rm -f ./*.s9pk
+          docker image prune -af
