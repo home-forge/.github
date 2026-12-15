@@ -55,16 +55,28 @@ jobs:
             -e "# type: ignore" \
             -e "eslint-disable" \
             -e "//nolint" \
+            -e "shellcheck disable" \
             --include="Dockerfile*" \
             --include="*.py" \
             --include="*.ts" \
             --include="*.go" \
+            --include="*.sh" \
             . 2>/dev/null || true)
+          rc=0
           if [[ -n "$found" ]]; then
             echo "ERROR: lint suppression directives are not allowed — fix the root cause"
             echo "$found"
-            exit 1
+            rc=1
           fi
+          # A .shellcheckrc with disable= silences checks repo-wide (home-forge/.github#12).
+          while IFS= read -r rcfile; do
+            if grep -q "disable=" "$rcfile"; then
+              echo "ERROR: $rcfile disables shellcheck checks — fix the root cause"
+              grep -n "disable=" "$rcfile"
+              rc=1
+            fi
+          done < <(find . -name .shellcheckrc -type f -not -path './.git/*')
+          exit "$rc"
 
       # Integration tests (home-forge-setup hf-write-tests, contract v2) are written by the
       # implementation session and can only run against the dev instance, after the merge.
