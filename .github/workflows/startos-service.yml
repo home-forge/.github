@@ -82,8 +82,7 @@ jobs:
       # implementation session and can only run against the dev instance, after the merge.
       # PR runs are not path-filtered, so this is where a syntax or shellcheck error in them
       # shows up before the merge (home-forge/.github#10). -x follows `source lib/common.sh`.
-      # --severity=error for now: older Wren-written tests carry hundreds of warnings (mostly
-      # SC2046 on `$([ ... ] && echo 0 || echo 1)`); raise it once the repos are cleaned up.
+      # Integration tests are linted at warning level since #12.
       - name: Lint integration tests (bash -n, shellcheck)
         if: hashFiles('tests/integration/**/*.sh') != ''
         run: |
@@ -92,7 +91,7 @@ jobs:
           for f in "${files[@]}"; do
             bash -n "$f" || rc=1
           done
-          docker run --rm -v "$PWD":/work:ro -w /work koalaman/shellcheck:v0.10.0 -x --severity=error "${files[@]}" || rc=1
+          docker run --rm -v "$PWD":/work:ro -w /work koalaman/shellcheck:v0.10.0 -x --severity=warning "${files[@]}" || rc=1
           exit "$rc"
 
       - name: Setup Deno
