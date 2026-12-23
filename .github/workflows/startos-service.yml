@@ -153,6 +153,14 @@ jobs:
           fi
           exit "$rc"
 
+      # Local test lane, phase 1 (home-forge-setup#109): opt-in by having scripts/local-serve.sh.
+      # Non-blocking for now; shell: bash sets pipefail, so tee does not hide a red run.
+      - name: Local integration scripts (scripts/local-serve.sh)
+        if: hashFiles('scripts/local-serve.sh') != ''
+        continue-on-error: true
+        shell: bash
+        run: bash tests/integration/run-local.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
       # StartOS 0.4.x layer: the same esbuild bundle `make s9pk` runs. Pull requests skip
       # `package` (home-forge/.github#6), so this is where a broken startos/ shows up before
       # the merge. Node 22 is installed on the runner (pi_deployment github-runner role).
